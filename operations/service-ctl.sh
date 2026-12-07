@@ -1,5 +1,5 @@
 #!/bin/sh
-# 宿主机唯一维护的无状态服务部署与原子回滚脚本（Go / Python 服务通用）。
+# 宿主机唯一维护的无状态服务部署与原子回滚脚本（Go / Python / Web 前端服务通用）。
 #
 # 设计约定：
 # 1. 业务配置已随 Dockerfile 打入业务镜像 (/app/config)，采集规则已打入公共 log-agent 镜像；
@@ -29,8 +29,9 @@ usage() {
   cat >&2 <<'USAGE'
 Usage:
   service-ctl.sh deploy --service <name> --env <dev|test|prod> --port <port> \
-    --image <app_image> --agent-image <agent_image> --otlp-endpoint <url> \
-    [--bind <ip>] [--region <region>] [--wait-seconds <sec>] [--health-url <url>]
+    [--https-port <port>] --image <app_image> --agent-image <agent_image> \
+    --otlp-endpoint <url> [--bind <ip>] [--region <region>] \
+    [--wait-seconds <sec>] [--health-url <url>]
 
   service-ctl.sh <service> <dev|test|prod> <port> <app_image> <agent_image> <otlp_endpoint>
 
@@ -46,6 +47,7 @@ ACTION="deploy"
 SERVICE_NAME=""
 APP_ENV=""
 HTTP_PORT=""
+HTTPS_PORT=""
 APP_IMAGE=""
 LOG_AGENT_IMAGE=""
 OTLP_ENDPOINT=""
@@ -97,6 +99,11 @@ while [ "$#" -gt 0 ]; do
     --port)
       [ "$#" -ge 2 ] || usage
       HTTP_PORT="$2"
+      shift 2
+      ;;
+    --https-port)
+      [ "$#" -ge 2 ] || usage
+      HTTPS_PORT="$2"
       shift 2
       ;;
     --image)
@@ -171,6 +178,7 @@ write_state_file() {
   mkdir -p "$STATE_DIR"
   cat >"$target_file" <<EOF
 SAVED_HTTP_PORT="${HTTP_PORT}"
+SAVED_HTTPS_PORT="${HTTPS_PORT}"
 SAVED_APP_IMAGE="${APP_IMAGE}"
 SAVED_LOG_AGENT_IMAGE="${LOG_AGENT_IMAGE}"
 SAVED_OTLP_ENDPOINT="${OTLP_ENDPOINT}"
@@ -196,30 +204,34 @@ compose_up() {
   target_endpoint="$4"
   target_bind="$5"
   target_region="$6"
+  target_https_port="${7:-}"
+
+  https_port_mapping=""
+  if [ -n "$target_https_port" ]; then
+    https_port_mapping=$(printf '\n      - "%s:%s:8443"' "$target_bind" "$target_https_port")
+  fi
 
   APP_IMAGE="$target_app_image" \
   LOG_AGENT_IMAGE="$target_agent_image" \
   APP_ENV="$APP_ENV" \
   APP_REGION="$target_region" \
-  BIND_ADDRESS="$target_bind" \
-  HTTP_PORT="$target_port" \
   OTLP_ENDPOINT="$target_endpoint" \
   OTLP_AUTH_TOKEN="$OTLP_AUTH_TOKEN" \
-  docker compose -p "$PROJECT_NAME" -f - up -d --remove-orphans <<'EOF'
+  docker compose -p "$PROJECT_NAME" -f - up -d --remove-orphans <<EOF
 services:
   app:
-    image: ${APP_IMAGE}
+    image: \${APP_IMAGE}
     restart: unless-stopped
     stop_grace_period: 20s
     depends_on:
       log-agent:
         condition: service_started
     environment:
-      APP_ENV: ${APP_ENV}
-      APP_REGION: ${APP_REGION}
+      APP_ENV: \${APP_ENV}
+      APP_REGION: \${APP_REGION}
       OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: http://log-agent:4318/v1/traces
     ports:
-      - "${BIND_ADDRESS}:${HTTP_PORT}:8080"
+      - "${target_bind}:${target_port}:8080"${https_port_mapping}
     volumes:
       - app-logs:/app/.data/logs
     logging: &default_logging
@@ -229,7 +241,7 @@ services:
         max-file: "3"
 
   log-agent:
-    image: ${LOG_AGENT_IMAGE}
+    image: \${LOG_AGENT_IMAGE}
     restart: unless-stopped
     mem_limit: 256m
     user: "0:0"
@@ -237,8 +249,8 @@ services:
     logging: *default_logging
     environment:
       GOMEMLIMIT: 200MiB
-      OTLP_ENDPOINT: ${OTLP_ENDPOINT}
-      OTLP_AUTH_TOKEN: ${OTLP_AUTH_TOKEN}
+      OTLP_ENDPOINT: \${OTLP_ENDPOINT}
+      OTLP_AUTH_TOKEN: \${OTLP_AUTH_TOKEN}
     volumes:
       - type: volume
         source: app-logs
@@ -288,7 +300,8 @@ if [ "$ACTION" = "rollback" ]; then
     "$SAVED_HTTP_PORT" \
     "$SAVED_OTLP_ENDPOINT" \
     "$SAVED_BIND_ADDRESS" \
-    "$SAVED_APP_REGION"
+    "$SAVED_APP_REGION" \
+    "${SAVED_HTTPS_PORT:-}"
   verify_health
   printf '==> Rollback succeeded: %s\n' "$SAVED_APP_IMAGE"
   exit 0
@@ -311,7 +324,7 @@ docker pull "$APP_IMAGE"
 docker pull "$LOG_AGENT_IMAGE"
 
 printf '==> Applying Compose stack %s...\n' "$PROJECT_NAME"
-compose_up "$APP_IMAGE" "$LOG_AGENT_IMAGE" "$HTTP_PORT" "$OTLP_ENDPOINT" "$BIND_ADDRESS" "$APP_REGION"
+compose_up "$APP_IMAGE" "$LOG_AGENT_IMAGE" "$HTTP_PORT" "$OTLP_ENDPOINT" "$BIND_ADDRESS" "$APP_REGION" "$HTTPS_PORT"
 
 if ! verify_health; then
   printf '[ERROR] Health verification failed for %s (%s)\n' "$PROJECT_NAME" "$APP_IMAGE" >&2
@@ -323,7 +336,8 @@ if ! verify_health; then
       "$SAVED_HTTP_PORT" \
       "$SAVED_OTLP_ENDPOINT" \
       "$SAVED_BIND_ADDRESS" \
-      "$SAVED_APP_REGION" || true
+      "$SAVED_APP_REGION" \
+      "${SAVED_HTTPS_PORT:-}" || true
   fi
   exit 1
 fi
